@@ -1,0 +1,15 @@
+[Unit]
+Description=CleanPulse Proxy & Clean-IP Orchestrator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/cleanpulse/app/cleanpulse serve --port 7777 --frontend-dir %h/.local/share/cleanpulse/app/frontend
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

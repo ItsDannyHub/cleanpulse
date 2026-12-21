@@ -1,0 +1,11 @@
+# Windows LLVM-MinGW UCRT toolchain scoping.
+# Linux (e.g. Arch `x86_64-unknown-linux-gnu`) and MSVC builds are completely unaffected.
+#
+# On Windows hosts with LLVM-MinGW UCRT installed alongside `stable-x86_64-pc-windows-gnu`:
+#   1. Compile helper once: rustc -O -C link-self-contained=yes backend/tools/rustc-wrap.rs -o backend/tools/rustc-wrap.exe
+#   2. Build/test with: RUSTC_WRAPPER=backend/tools/rustc-wrap.exe cargo test --target x86_64-pc-windows-gnullvm
+[target.x86_64-pc-windows-gnullvm]
+linker = "x86_64-w64-mingw32-clang"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

@@ -1,0 +1,130 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg: #0A0A0B;
+  --surface: #111113;
+  --graph: #0D0D0F;
+  --grid: #1E1E22;
+  --border: #232327;
+  --text: #F4F4F5;
+  --muted: #71717A;
+  --ok: #22C55E;
+  --warn: #D97706;
+  --bad: #EF4444;
+  --standby: #52525B;
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+}
+
+html[dir='ltr'] body {
+  font-family: Inter, 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html[dir='rtl'] body {
+  font-family: 'Vazirmatn', 'Segoe UI', Tahoma, system-ui, sans-serif;
+}
+
+/* Flat Linear / Raycast hairline panel */
+.card,
+.glass,
+.glass-strong {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+/* Tabular LTR monospace numbers inside both LTR & RTL layouts */
+.num-ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Buttons — crisp solid white primary, flat hairline secondary */
+.btn {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-[4px] px-3 py-1.5 text-xs font-medium transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed;
+}
+
+.btn-primary {
+  @apply btn;
+  background-color: #F4F4F5;
+  color: #0A0A0B;
+  border: 1px solid #F4F4F5;
+}
+.btn-primary:hover:not(:disabled) {
+  background-color: #E4E4E7;
+  border-color: #E4E4E7;
+}
+
+.btn-secondary {
+  @apply btn;
+  background-color: #111113;
+  color: #F4F4F5;
+  border: 1px solid #232327;
+}
+.btn-secondary:hover:not(:disabled) {
+  background-color: #18181B;
+  border-color: #3F3F46;
+}
+
+.btn-danger {
+  @apply btn;
+  background-color: #111113;
+  color: #EF4444;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+.btn-danger:hover:not(:disabled) {
+  background-color: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.input {
+  @apply w-full rounded-[4px] px-2.5 py-1.5 text-xs text-[#F4F4F5] placeholder-[#71717A] transition-colors focus:outline-none;
+  background-color: #0D0D0F;
+  border: 1px solid #232327;
+}
+.input:focus {
+  border-color: #52525B;
+}
+
+/* Native draggable titlebar area */
+.drag-region {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Slim dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #232327;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3F3F46;
+}
+
+html.slim-mode,
+html.slim-mode body,
+html.slim-mode #app {
+  min-height: 0 !important;
+  height: 100% !important;
+  max-height: 100vh !important;
+  overflow: hidden !important;
+  background-color: #0A0A0B;
+}
