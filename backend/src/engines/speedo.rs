@@ -30,6 +30,7 @@ fn is_usable_tunnel_ipv4(ip: &str) -> bool {
 
 /// Strictly read-only parser for Windows `ipconfig` output.
 /// Never reads Speedo configs, credentials, or touches any adapter.
+#[cfg(any(target_os = "windows", test))]
 pub fn parse_speedo_from_ipconfig(output: &str) -> Vec<SpeedoAdapterInfo> {
     let mut adapters: Vec<SpeedoAdapterInfo> = Vec::new();
     let mut current: Option<(String, Option<String>)> = None;

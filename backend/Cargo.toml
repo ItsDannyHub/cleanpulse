@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "cleanpulse-desktop"
-path = "src/bin/cleanpulse_desktop.rs"
+path = "src/bin/cleanpulse_desktop/main.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -49,6 +49,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tao = "0.30"
 wry = "0.47"
 

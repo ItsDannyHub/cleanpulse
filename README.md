@@ -84,13 +84,16 @@ cd ..
 powershell -ExecutionPolicy Bypass -File scripts\windows\install-windows.ps1 -SkipBuild -DashboardPort 17777 -MixedPort 10818
 ```
 
-### Arch Linux (`systemd --user`)
+### Arch Linux / Omarchy (`webkit2gtk-4.1` + `systemd --user`)
 
 ```bash
+sudo pacman -S --needed webkit2gtk-4.1 gtk3 pkgconf
 chmod +x scripts/arch/install-arch.sh
 ./scripts/arch/install-arch.sh
 systemctl --user start cleanpulse.service
 ```
+
+This builds both `cleanpulse` and the native WebKitGTK 4.1 `cleanpulse-desktop` launcher, installs `~/.local/share/applications/cleanpulse.desktop` (with `assets/cleanpulse.png`), and prints optional Hyprland window rules from [`docs/hyprland-rules.conf`](docs/hyprland-rules.conf) without modifying `~/.config/hypr/hyprland.conf`.
 
 Dashboard URL: `http://127.0.0.1:7777`
 

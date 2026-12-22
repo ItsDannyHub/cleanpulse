@@ -7,6 +7,7 @@ use tracing::info;
 #[cfg(not(windows))]
 use tracing::warn;
 
+#[cfg(target_os = "windows")]
 const WIN_INET_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

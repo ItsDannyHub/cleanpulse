@@ -1,424 +1,312 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
-use serde::{Deserialize, Serialize};
+use super::{
+    append_diag_log, load_window_state, make_emerald_rgba, mode_logical_size,
+    mode_min_logical_size, parse_arg_u16, save_window_state, WindowState,
+};
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowExtWindows;
+use tao::window::{Icon as TaoIcon, WindowBuilder};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_ALL_ACCESS};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadIconW, LoadImageW,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, IDI_APPLICATION, IMAGE_ICON,
+    LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+};
+use wry::{WebContext, WebViewBuilder};
 
-fn parse_arg_u16(args: &[String], flag: &str, default: u16) -> u16 {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .and_then(|w| w[1].parse::<u16>().ok())
-        .unwrap_or(default)
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WM_TRAYICON: u32 = WM_APP + 1;
+const CMD_SHOW: usize = 1001;
+const CMD_TOGGLE_SLIM: usize = 1002;
+const CMD_ALWAYS_ON_TOP: usize = 1003;
+const CMD_RESTORE_PROXY: usize = 1004;
+const CMD_QUIT: usize = 1005;
+
+#[derive(Debug, Clone)]
+enum UserEvent {
+    Ipc(String),
+    TrayMenu(&'static str),
+    TrayClick,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WindowState {
-    mode: String, // "expanded" | "slim" | "pro"
-    x: Option<i32>,
-    y: Option<i32>,
-    always_on_top: bool,
+struct TrayCtx {
+    proxy: EventLoopProxy<UserEvent>,
+    always_on_top: Arc<AtomicBool>,
+    taskbar_created_msg: u32,
+    nid: NOTIFYICONDATAW,
 }
 
-impl Default for WindowState {
-    fn default() -> Self {
-        Self {
-            mode: "expanded".to_string(),
-            x: None,
-            y: None,
-            always_on_top: false,
+struct NativeTray {
+    hwnd: HWND,
+    nid: NOTIFYICONDATAW,
+    ctx_ptr: *mut TrayCtx,
+    added: bool,
+}
+
+impl NativeTray {
+    fn remove(&mut self) {
+        if self.added {
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &self.nid);
+            }
+            self.added = false;
+        }
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+            self.hwnd = null_mut();
+        }
+        if !self.ctx_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.ctx_ptr));
+            }
+            self.ctx_ptr = null_mut();
         }
     }
 }
 
-fn mode_logical_size(mode: &str) -> (f64, f64, bool) {
-    match mode {
-        "slim" => (780.0, 96.0, false),
-        "pro" => (1040.0, 680.0, true),
-        _ => (920.0, 560.0, true),
+impl Drop for NativeTray {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
-fn mode_min_logical_size(mode: &str) -> (f64, f64) {
-    match mode {
-        "slim" => (680.0, 88.0),
-        "pro" => (840.0, 540.0),
-        _ => (780.0, 480.0),
-    }
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn append_diag_log(path: &Path, line: &str) {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{}", line);
-    }
-}
-
-fn load_window_state(path: &Path) -> WindowState {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_window_state(path: &Path, state: &WindowState) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-#[cfg(windows)]
-fn app_main() {
-    use std::net::{SocketAddr, TcpStream};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command};
-    use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-    use tao::dpi::{LogicalSize, PhysicalPosition};
-    use tao::event::{Event, StartCause, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-    use tao::platform::windows::WindowExtWindows;
-    use tao::window::{Icon as TaoIcon, WindowBuilder};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_ALL_ACCESS};
-    use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadIconW, LoadImageW,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA,
-        IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
-        WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
-    };
-    use wry::{WebContext, WebViewBuilder};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const WM_TRAYICON: u32 = WM_APP + 1;
-    const CMD_SHOW: usize = 1001;
-    const CMD_TOGGLE_SLIM: usize = 1002;
-    const CMD_ALWAYS_ON_TOP: usize = 1003;
-    const CMD_RESTORE_PROXY: usize = 1004;
-    const CMD_QUIT: usize = 1005;
-
-    #[derive(Debug, Clone)]
-    enum UserEvent {
-        Ipc(String),
-        TrayMenu(&'static str),
-        TrayClick,
-    }
-
-    struct TrayCtx {
-        proxy: EventLoopProxy<UserEvent>,
-        always_on_top: Arc<AtomicBool>,
-        taskbar_created_msg: u32,
-        nid: NOTIFYICONDATAW,
-    }
-
-    struct NativeTray {
-        hwnd: HWND,
-        nid: NOTIFYICONDATAW,
-        ctx_ptr: *mut TrayCtx,
-        added: bool,
-    }
-
-    impl NativeTray {
-        fn remove(&mut self) {
-            if self.added {
-                unsafe {
-                    Shell_NotifyIconW(NIM_DELETE, &self.nid);
-                }
-                self.added = false;
-            }
-            if !self.hwnd.is_null() {
-                unsafe {
-                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                    DestroyWindow(self.hwnd);
-                }
-                self.hwnd = null_mut();
-            }
-            if !self.ctx_ptr.is_null() {
-                unsafe {
-                    drop(Box::from_raw(self.ctx_ptr));
-                }
-                self.ctx_ptr = null_mut();
-            }
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = lparam as *const CREATESTRUCTW;
+        if !cs.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
+        return 1;
     }
 
-    impl Drop for NativeTray {
-        fn drop(&mut self) {
-            self.remove();
-        }
-    }
-
-    unsafe extern "system" fn tray_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_NCCREATE {
-            let cs = lparam as *const CREATESTRUCTW;
-            if !cs.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
-            }
-            return 1;
-        }
-
-        let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayCtx;
-        if !ctx_ptr.is_null() {
-            let ctx = &*ctx_ptr;
-            if msg == WM_TRAYICON {
-                let mouse_msg = lparam as u32;
-                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
-                    let _ = ctx.proxy.send_event(UserEvent::TrayClick);
-                    return 0;
-                } else if mouse_msg == WM_RBUTTONUP {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut pt);
-                    SetForegroundWindow(hwnd);
-                    let hmenu = CreatePopupMenu();
-                    if !hmenu.is_null() {
-                        let show_txt = to_wide("Show Window");
-                        let slim_txt = to_wide("Toggle Slim Widget / Expanded");
-                        let top_txt = to_wide("Always on Top");
-                        let restore_txt = to_wide("Restore System Proxy (Emergency)");
-                        let quit_txt = to_wide("Safe Quit CleanPulse");
-                        let top_flags = MF_STRING
-                            | if ctx.always_on_top.load(Ordering::Relaxed) {
-                                MF_CHECKED
-                            } else {
-                                MF_UNCHECKED
-                            };
-
-                        AppendMenuW(hmenu, MF_STRING, CMD_SHOW, show_txt.as_ptr());
-                        AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_SLIM, slim_txt.as_ptr());
-                        AppendMenuW(hmenu, top_flags, CMD_ALWAYS_ON_TOP, top_txt.as_ptr());
-                        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-                        AppendMenuW(hmenu, MF_STRING, CMD_RESTORE_PROXY, restore_txt.as_ptr());
-                        AppendMenuW(hmenu, MF_STRING, CMD_QUIT, quit_txt.as_ptr());
-
-                        let cmd = TrackPopupMenu(
-                            hmenu,
-                            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            null(),
-                        ) as usize;
-                        DestroyMenu(hmenu);
-                        PostMessageW(hwnd, WM_NULL, 0, 0);
-
-                        let action = match cmd {
-                            CMD_SHOW => Some("show"),
-                            CMD_TOGGLE_SLIM => Some("toggle_slim"),
-                            CMD_ALWAYS_ON_TOP => Some("always_on_top"),
-                            CMD_RESTORE_PROXY => Some("restore_proxy"),
-                            CMD_QUIT => Some("quit"),
-                            _ => None,
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayCtx;
+    if !ctx_ptr.is_null() {
+        let ctx = &*ctx_ptr;
+        if msg == WM_TRAYICON {
+            let mouse_msg = lparam as u32;
+            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                let _ = ctx.proxy.send_event(UserEvent::TrayClick);
+                return 0;
+            } else if mouse_msg == WM_RBUTTONUP {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                let hmenu = CreatePopupMenu();
+                if !hmenu.is_null() {
+                    let show_txt = to_wide("Show Window");
+                    let slim_txt = to_wide("Toggle Slim Widget / Expanded");
+                    let top_txt = to_wide("Always on Top");
+                    let restore_txt = to_wide("Restore System Proxy (Emergency)");
+                    let quit_txt = to_wide("Safe Quit CleanPulse");
+                    let top_flags = MF_STRING
+                        | if ctx.always_on_top.load(Ordering::Relaxed) {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
                         };
-                        if let Some(a) = action {
-                            let _ = ctx.proxy.send_event(UserEvent::TrayMenu(a));
-                        }
+
+                    AppendMenuW(hmenu, MF_STRING, CMD_SHOW, show_txt.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_SLIM, slim_txt.as_ptr());
+                    AppendMenuW(hmenu, top_flags, CMD_ALWAYS_ON_TOP, top_txt.as_ptr());
+                    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(hmenu, MF_STRING, CMD_RESTORE_PROXY, restore_txt.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, CMD_QUIT, quit_txt.as_ptr());
+
+                    let cmd = TrackPopupMenu(
+                        hmenu,
+                        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    ) as usize;
+                    DestroyMenu(hmenu);
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+
+                    let action = match cmd {
+                        CMD_SHOW => Some("show"),
+                        CMD_TOGGLE_SLIM => Some("toggle_slim"),
+                        CMD_ALWAYS_ON_TOP => Some("always_on_top"),
+                        CMD_RESTORE_PROXY => Some("restore_proxy"),
+                        CMD_QUIT => Some("quit"),
+                        _ => None,
+                    };
+                    if let Some(a) = action {
+                        let _ = ctx.proxy.send_event(UserEvent::TrayMenu(a));
                     }
-                    return 0;
                 }
-            } else if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-                Shell_NotifyIconW(NIM_ADD, &ctx.nid);
                 return 0;
             }
+        } else if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+            Shell_NotifyIconW(NIM_ADD, &ctx.nid);
+            return 0;
         }
-
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    fn create_native_tray(
-        port: u16,
-        exe_dir: &Path,
-        runtime_dir: &Path,
-        proxy: EventLoopProxy<UserEvent>,
-        always_on_top: Arc<AtomicBool>,
-    ) -> Option<NativeTray> {
-        unsafe {
-            let hinstance = GetModuleHandleW(null());
-            let class_name = to_wide(&format!("CleanPulseTrayClass_{}", port));
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(tray_wnd_proc),
-                hInstance: hinstance,
-                lpszClassName: class_name.as_ptr(),
-                ..std::mem::zeroed()
-            };
-            let _ = RegisterClassW(&wc);
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
 
-            let taskbar_msg_name = to_wide("TaskbarCreated");
-            let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+fn create_native_tray(
+    port: u16,
+    exe_dir: &Path,
+    runtime_dir: &Path,
+    proxy: EventLoopProxy<UserEvent>,
+    always_on_top: Arc<AtomicBool>,
+) -> Option<NativeTray> {
+    unsafe {
+        let hinstance = GetModuleHandleW(null());
+        let class_name = to_wide(&format!("CleanPulseTrayClass_{}", port));
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        let _ = RegisterClassW(&wc);
 
-            let icon_candidates = [
-                exe_dir.join("cleanpulse.ico"),
-                exe_dir.join("..\\..\\..\\..\\assets\\cleanpulse.ico"),
-            ];
-            let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON = null_mut();
-            for cand in &icon_candidates {
-                if cand.is_file() {
-                    let wide_path = to_wide(&cand.to_string_lossy());
-                    let loaded = LoadImageW(
-                        null_mut(),
-                        wide_path.as_ptr(),
-                        IMAGE_ICON,
-                        16,
-                        16,
-                        LR_LOADFROMFILE,
-                    );
-                    if !loaded.is_null() {
-                        hicon = loaded as _;
-                        break;
-                    }
+        let taskbar_msg_name = to_wide("TaskbarCreated");
+        let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+
+        let icon_candidates = [
+            exe_dir.join("cleanpulse.ico"),
+            exe_dir.join("..\\..\\..\\..\\assets\\cleanpulse.ico"),
+        ];
+        let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON = null_mut();
+        for cand in &icon_candidates {
+            if cand.is_file() {
+                let wide_path = to_wide(&cand.to_string_lossy());
+                let loaded = LoadImageW(
+                    null_mut(),
+                    wide_path.as_ptr(),
+                    IMAGE_ICON,
+                    16,
+                    16,
+                    LR_LOADFROMFILE,
+                );
+                if !loaded.is_null() {
+                    hicon = loaded as _;
+                    break;
                 }
             }
-            if hicon.is_null() {
-                hicon = LoadIconW(null_mut(), IDI_APPLICATION);
-            }
+        }
+        if hicon.is_null() {
+            hicon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
 
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.uID = port as u32;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = hicon;
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.uID = port as u32;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = hicon;
 
-            let tip = to_wide(&format!("CleanPulse — 127.0.0.1:{} (Safe Mode)", port));
-            for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.iter()) {
-                *dst = *src;
-            }
+        let tip = to_wide(&format!("CleanPulse — 127.0.0.1:{} (Safe Mode)", port));
+        for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.iter()) {
+            *dst = *src;
+        }
 
-            let ctx_ptr = Box::into_raw(Box::new(TrayCtx {
-                proxy,
-                always_on_top,
-                taskbar_created_msg,
-                nid,
-            }));
+        let ctx_ptr = Box::into_raw(Box::new(TrayCtx {
+            proxy,
+            always_on_top,
+            taskbar_created_msg,
+            nid,
+        }));
 
-            let hwnd = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                class_name.as_ptr(),
-                WS_OVERLAPPED,
-                0,
-                0,
-                0,
-                0,
-                null_mut(),
-                null_mut(),
-                hinstance,
-                ctx_ptr as _,
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            ctx_ptr as _,
+        );
+        if hwnd.is_null() {
+            let err = std::io::Error::last_os_error();
+            drop(Box::from_raw(ctx_ptr));
+            append_diag_log(
+                &runtime_dir.join("desktop-tray.log"),
+                &format!("Tray window creation failed: {}", err),
             );
-            if hwnd.is_null() {
-                let err = std::io::Error::last_os_error();
-                drop(Box::from_raw(ctx_ptr));
-                append_diag_log(
-                    &runtime_dir.join("desktop-tray.log"),
-                    &format!("Tray window creation failed: {}", err),
-                );
-                return None;
-            }
-
-            nid.hWnd = hwnd;
-            (*ctx_ptr).nid = nid;
-
-            let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-            if !added {
-                let err = std::io::Error::last_os_error();
-                append_diag_log(
-                    &runtime_dir.join("desktop-tray.log"),
-                    &format!("Shell_NotifyIconW(NIM_ADD) failed: {}", err),
-                );
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DestroyWindow(hwnd);
-                drop(Box::from_raw(ctx_ptr));
-                return None;
-            }
-
-            Some(NativeTray {
-                hwnd,
-                nid,
-                ctx_ptr,
-                added: true,
-            })
+            return None;
         }
-    }
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+        nid.hWnd = hwnd;
+        (*ctx_ptr).nid = nid;
 
-    fn make_emerald_rgba(size: u32) -> Vec<u8> {
-        let mut rgba = vec![0u8; (size * size * 4) as usize];
-        let s = size as f32;
-        for y in 0..size {
-            for x in 0..size {
-                let idx = ((y * size + x) * 4) as usize;
-                let border = x <= 1 || y <= 1 || x + 2 >= size || y + 2 >= size;
-                if border {
-                    // #232327 hairline border
-                    rgba[idx..idx + 4].copy_from_slice(&[35, 35, 39, 255]);
-                } else {
-                    // #0A0A0B background
-                    rgba[idx..idx + 4].copy_from_slice(&[10, 10, 11, 255]);
-                }
-                // Simple crisp green pulse line
-                let nx = x as f32 / s;
-                let ny = y as f32 / s;
-                let target_y = if nx < 0.34 {
-                    0.54
-                } else if nx < 0.44 {
-                    0.54 - (nx - 0.34) / 0.10 * 0.30
-                } else if nx < 0.56 {
-                    0.24 + (nx - 0.44) / 0.12 * 0.52
-                } else if nx < 0.67 {
-                    0.76 - (nx - 0.56) / 0.11 * 0.30
-                } else if nx < 0.78 {
-                    0.46 + (nx - 0.67) / 0.11 * 0.08
-                } else {
-                    0.54
-                };
-                if nx >= 0.16 && nx <= 0.84 && (ny - target_y).abs() <= 0.065 {
-                    rgba[idx..idx + 4].copy_from_slice(&[34, 197, 94, 255]);
-                }
-            }
+        let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        if !added {
+            let err = std::io::Error::last_os_error();
+            append_diag_log(
+                &runtime_dir.join("desktop-tray.log"),
+                &format!("Shell_NotifyIconW(NIM_ADD) failed: {}", err),
+            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+            drop(Box::from_raw(ctx_ptr));
+            return None;
         }
-        rgba
-    }
 
-    fn kill_child(child: &mut Option<Child>) {
-        if let Some(mut c) = child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        Some(NativeTray {
+            hwnd,
+            nid,
+            ctx_ptr,
+            added: true,
+        })
     }
+}
 
+fn kill_child(child: &mut Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let port = parse_arg_u16(&args, "--port", 17777);
     let mixed_port = parse_arg_u16(&args, "--mixed-port", 10818);
@@ -743,7 +631,7 @@ fn app_main() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                     let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                     match cmd {
-                        "set_mode" => {
+                        "set_mode" | "set_window_mode" => {
                             if let Some(m) = val.get("mode").and_then(|v| v.as_str()) {
                                 apply_mode(m, &window, &webview, &mut win_state, &state_path, &diag_log);
                             }
@@ -761,10 +649,10 @@ fn app_main() {
                         "minimize" => {
                             window.set_minimized(true);
                         }
-                        "toggle_maximize" => {
+                        "toggle_maximize" | "maximize" => {
                             window.set_maximized(!window.is_maximized());
                         }
-                        "hide_to_tray" => {
+                        "hide_to_tray" | "close" => {
                             save_window_state(&state_path, &win_state);
                             if has_tray {
                                 window.set_visible(false);
@@ -807,34 +695,4 @@ fn app_main() {
             _ => {}
         }
     });
-}
-
-#[cfg(not(windows))]
-fn app_main() {
-    use std::process::Command;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let port = parse_arg_u16(&args, "--port", 7777);
-    let mixed_port = parse_arg_u16(&args, "--mixed-port", 10818);
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut child = Command::new(exe_dir.join("cleanpulse"))
-        .args([
-            "serve",
-            "--port",
-            &port.to_string(),
-            "--mixed-port",
-            &mixed_port.to_string(),
-        ])
-        .spawn()
-        .expect("failed to start cleanpulse");
-    let _ = Command::new("xdg-open")
-        .arg(format!("http://127.0.0.1:{}", port))
-        .spawn();
-    let _ = child.wait();
-}
-
-fn main() {
-    app_main();
 }

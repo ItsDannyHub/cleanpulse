@@ -67,6 +67,7 @@ fn is_usable_ipv4(ip: &str) -> bool {
 }
 
 /// Parses Windows `ipconfig` output into `(adapter name, IPv4)` entries.
+#[cfg(any(target_os = "windows", test))]
 pub fn parse_windows_ipconfig(output: &str) -> Vec<LanInterface> {
     let mut interfaces = Vec::new();
     let mut current_adapter: Option<String> = None;

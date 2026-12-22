@@ -505,6 +505,10 @@ async fn main() -> anyhow::Result<()> {
             let tel_handle = tokio::spawn(async move {
                 let mut prev_clash: Option<(u64, u64)> = None;
                 let mut prev_speedo: Option<(u64, u64)> = None;
+                #[cfg(target_os = "linux")]
+                let mut prev_linux: Option<(u64, u64)> = None;
+                #[cfg(target_os = "linux")]
+                let mut cached_linux_iface: Option<String> = None;
                 let mut tick_count: u64 = 0;
                 let mut cached_adapter: Option<String> = None;
                 let mut last_rtt_ms: Option<f64> = None;
@@ -536,6 +540,8 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(api) = clash {
                         source = "sing-box";
                         prev_speedo = None;
+                        #[cfg(target_os = "linux")]
+                        { prev_linux = None; }
                         if let Ok(val) = api.connections().await {
                             let up = val.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
                             let down = val.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -602,8 +608,49 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
                         } else {
-                            last_rtt_ms = None;
-                            baseline_rtt_ms = None;
+                            #[cfg(target_os = "linux")]
+                            {
+                                if tick_count == 1 || tick_count % 5 == 0 {
+                                    let detected = platform::linux_net::detect_active_linux_interface();
+                                    if detected != cached_linux_iface {
+                                        prev_linux = None;
+                                        cached_linux_iface = detected;
+                                    }
+                                }
+                                if let Some(iface) = cached_linux_iface.as_deref() {
+                                    source = "system";
+                                    if let Some(curr) = platform::linux_net::read_linux_iface_bytes(iface) {
+                                        let (d_rate, u_rate) = engines::speedo::compute_byte_rate(prev_linux, curr);
+                                        down_bps = d_rate;
+                                        up_bps = u_rate;
+                                        prev_linux = Some(curr);
+                                    }
+                                    if tick_count == 1 || tick_count % 15 == 0 {
+                                        if let Some(ref c) = ping_client {
+                                            let t0 = std::time::Instant::now();
+                                            if let Ok(resp) = c.get("https://cp.cloudflare.com/generate_204").send().await {
+                                                if resp.status().is_success() || resp.status().as_u16() == 204 {
+                                                    let rtt = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                                                    last_rtt_ms = Some(rtt);
+                                                    baseline_rtt_ms = Some(
+                                                        baseline_rtt_ms
+                                                            .map(|b| ((b * 0.85 + rtt * 0.15) * 10.0).round() / 10.0)
+                                                            .unwrap_or(rtt),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    last_rtt_ms = None;
+                                    baseline_rtt_ms = None;
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                last_rtt_ms = None;
+                                baseline_rtt_ms = None;
+                            }
                         }
                     }
 

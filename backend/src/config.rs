@@ -65,9 +65,14 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn resolve() -> AppResult<Self> {
+        let dir_name = if cfg!(windows) {
+            "CleanPulse"
+        } else {
+            "cleanpulse"
+        };
         let base = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("CleanPulse");
+            .join(dir_name);
         Self::from_root(base)
     }
 
