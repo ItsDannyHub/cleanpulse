@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::unix::{EventLoopBuilderExtUnix, WindowExtUnix};
+use tao::platform::unix::WindowExtUnix;
 use tao::window::{Icon as TaoIcon, WindowBuilder};
 use wry::{WebContext, WebViewBuilder, WebViewBuilderExtUnix};
 
@@ -63,10 +63,11 @@ fn kill_child_pg(child: &mut Option<Child>) {
             libc::killpg(pgid, libc::SIGTERM);
         }
         std::thread::sleep(Duration::from_millis(120));
-        if let Ok(None) = c.try_wait() {
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
+        if matches!(c.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
         }
         let _ = c.kill();
         let _ = c.wait();
@@ -82,6 +83,11 @@ impl Drop for BackendGuard {
 }
 
 pub fn run() {
+    // Prevent WebKitGTK 4.1 blank frames / GPU spikes on Wayland / Hyprland compositors.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let port = parse_arg_u16(&args, "--port", 7777);
     let mixed_port = parse_arg_u16(&args, "--mixed-port", 10818);
@@ -167,12 +173,14 @@ pub fn run() {
     };
 
     let mut win_state: WindowState = load_window_state(&state_path);
-    let (init_w, init_h, init_resizable) = mode_logical_size(&win_state.mode);
+    let (init_w, init_h, _) = mode_logical_size(&win_state.mode);
     let (init_min_w, init_min_h) = mode_min_logical_size(&win_state.mode);
 
-    let mut elb = EventLoopBuilder::<UserEvent>::with_user_event();
-    elb.with_app_id("cleanpulse-desktop");
-    let event_loop = elb.build();
+    // Leave GTK app_id as None: tao 0.30.8 passes app_id directly to gtk::Application::new,
+    // where GLib rejects non-dotted IDs like "cleanpulse-desktop" and panics.
+    // GTK/Wayland automatically derives xdg_toplevel.app_id from the binary name (`cleanpulse-desktop`),
+    // matching Hyprland `class:^(cleanpulse-desktop)$` and `StartupWMClass=cleanpulse-desktop`.
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let rgba = make_emerald_rgba(32);
@@ -181,7 +189,9 @@ pub fn run() {
     let mut wb = WindowBuilder::new()
         .with_title("CleanPulse")
         .with_decorations(false)
-        .with_resizable(init_resizable)
+        // Keep resizable=true on GTK3/Wayland so compositor/GTK can shrink to Slim Widget (780x96);
+        // Slim height is constrained via min_inner_size + max_inner_size instead of resizable=false.
+        .with_resizable(true)
         .with_always_on_top(win_state.always_on_top)
         .with_min_inner_size(LogicalSize::new(init_min_w, init_min_h))
         .with_inner_size(LogicalSize::new(init_w, init_h))
@@ -191,7 +201,9 @@ pub fn run() {
         wb = wb.with_max_inner_size(LogicalSize::new(init_w, init_h));
     }
 
-    let window = wb.build(&event_loop).expect("failed to build native GTK window");
+    let window = wb
+        .build(&event_loop)
+        .expect("failed to build native GTK window");
     let vbox = window
         .default_vbox()
         .expect("tao GTK window is missing default vbox");
@@ -205,7 +217,9 @@ pub fn run() {
     let mut web_context = WebContext::new(Some(webview_data_dir));
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&format!("http://127.0.0.1:{}", port))
-        .with_background_color((10, 10, 11, 255))
+        // wry 0.47.2 passes RGBA bytes directly into gdk::RGBA::new(f64, ...) without /255.0;
+        // (0, 0, 0, 1) renders true opaque black before CSS #0A0A0B paints, avoiding a white flash.
+        .with_background_color((0, 0, 0, 1))
         .with_initialization_script(&init_script)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
@@ -214,7 +228,6 @@ pub fn run() {
         .expect("failed to initialize WebKitGTK 4.1 webview");
 
     // Graceful no-op tray notice on Hyprland/Omarchy (avoids crashing when no SNI daemon runs).
-    let has_tray = false;
     append_diag_log(
         &diag_log,
         "[tray] Linux StatusNotifierItem tray disabled; closing window quits GUI cleanly (systemd service keeps running if active).",
@@ -226,21 +239,24 @@ pub fn run() {
                            st: &mut WindowState,
                            sp: &Path,
                            dlog: &Path| {
-        let (w, h, resizable) = mode_logical_size(mode);
+        let (w, h, _) = mode_logical_size(mode);
         let (min_w, min_h) = mode_min_logical_size(mode);
         st.mode = mode.to_string();
 
         if win.is_maximized() {
             win.set_maximized(false);
         }
-        // Lower min_inner_size BEFORE shrinking to Slim Widget so GTK doesn't clamp height.
-        win.set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
+        // Keep resizable=true on GTK3/Wayland so resizing in either direction is never blocked.
+        win.set_resizable(true);
         if mode == "slim" {
+            // Lower min_inner_size FIRST when shrinking so GTK3 doesn't clamp height above 96px.
+            win.set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
             win.set_max_inner_size(Some(LogicalSize::new(w, h)));
         } else {
+            // Clear max_inner_size FIRST when expanding so Expanded (920x560) / Pro (1040x680) aren't capped.
             win.set_max_inner_size(Option::<LogicalSize<f64>>::None);
+            win.set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
         }
-        win.set_resizable(resizable);
         win.set_inner_size(LogicalSize::new(w, h));
 
         save_window_state(sp, st);
@@ -265,12 +281,8 @@ pub fn run() {
                 ..
             } => {
                 save_window_state(&state_path, &win_state);
-                if has_tray {
-                    window.set_visible(false);
-                } else {
-                    kill_child_pg(&mut backend_guard.0);
-                    *control_flow = ControlFlow::Exit;
-                }
+                kill_child_pg(&mut backend_guard.0);
+                *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
                 event: WindowEvent::Moved(pos),
@@ -306,24 +318,15 @@ pub fn run() {
                         "toggle_maximize" | "maximize" => {
                             window.set_maximized(!window.is_maximized());
                         }
-                        "hide_to_tray" | "close" => {
+                        "hide_to_tray" | "close" | "quit" => {
                             save_window_state(&state_path, &win_state);
-                            if has_tray {
-                                window.set_visible(false);
-                            } else {
-                                kill_child_pg(&mut backend_guard.0);
-                                *control_flow = ControlFlow::Exit;
-                            }
+                            kill_child_pg(&mut backend_guard.0);
+                            *control_flow = ControlFlow::Exit;
                         }
                         "restore_proxy" => {
                             if backend_exe.is_file() {
                                 let _ = Command::new(&backend_exe).arg("restore-proxy").spawn();
                             }
-                        }
-                        "quit" => {
-                            save_window_state(&state_path, &win_state);
-                            kill_child_pg(&mut backend_guard.0);
-                            *control_flow = ControlFlow::Exit;
                         }
                         _ => {}
                     }

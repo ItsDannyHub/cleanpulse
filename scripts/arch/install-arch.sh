@@ -7,6 +7,16 @@ ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
+# Verify build toolchain prerequisites
+for tool in cargo npm; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "Missing required build tool: $tool"
+        echo "Install build tools on Arch / Omarchy with:"
+        echo "  sudo pacman -S --needed rust nodejs npm"
+        exit 1
+    fi
+done
+
 # Verify Arch Linux native WebKitGTK 4.1 build dependencies (NOT legacy AUR webkit2gtk)
 if command -v pkg-config >/dev/null 2>&1; then
     if ! pkg-config --exists webkit2gtk-4.1 gtk+-3.0; then
@@ -38,9 +48,11 @@ chmod +x "$APP_DIR/cleanpulse" "$APP_DIR/cleanpulse-desktop"
 rm -rf "$APP_DIR/frontend"/*
 cp -r "$ROOT_DIR/frontend/dist/." "$APP_DIR/frontend/"
 
+ICON_FIELD="cleanpulse"
 if [ -f "$ROOT_DIR/assets/cleanpulse.png" ]; then
     cp "$ROOT_DIR/assets/cleanpulse.png" "$APP_DIR/cleanpulse.png"
     cp "$ROOT_DIR/assets/cleanpulse.png" "$ICON_DIR/cleanpulse.png"
+    ICON_FIELD="$APP_DIR/cleanpulse.png"
 fi
 if [ -f "$ROOT_DIR/assets/cleanpulse.ico" ]; then
     cp "$ROOT_DIR/assets/cleanpulse.ico" "$APP_DIR/cleanpulse.ico"
@@ -53,7 +65,7 @@ Type=Application
 Name=CleanPulse
 Comment=Self-healing proxy/VPN orchestrator and Clean-IP scanner
 Exec=$APP_DIR/cleanpulse-desktop --port 7777 --mixed-port 10818
-Icon=cleanpulse
+Icon=$ICON_FIELD
 Terminal=false
 Categories=Network;Utility;
 StartupWMClass=cleanpulse-desktop

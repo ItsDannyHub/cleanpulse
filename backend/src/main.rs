@@ -618,12 +618,22 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                 }
                                 if let Some(iface) = cached_linux_iface.as_deref() {
-                                    source = "system";
                                     if let Some(curr) = platform::linux_net::read_linux_iface_bytes(iface) {
+                                        source = "system";
                                         let (d_rate, u_rate) = engines::speedo::compute_byte_rate(prev_linux, curr);
                                         down_bps = d_rate;
                                         up_bps = u_rate;
                                         prev_linux = Some(curr);
+                                    } else {
+                                        // Interface disappeared (e.g. VPN/TUN dropped); re-detect immediately.
+                                        prev_linux = None;
+                                        cached_linux_iface = platform::linux_net::detect_active_linux_interface();
+                                        if let Some(next_iface) = cached_linux_iface.as_deref() {
+                                            if let Some(curr) = platform::linux_net::read_linux_iface_bytes(next_iface) {
+                                                source = "system";
+                                                prev_linux = Some(curr);
+                                            }
+                                        }
                                     }
                                     if tick_count == 1 || tick_count % 15 == 0 {
                                         if let Some(ref c) = ping_client {

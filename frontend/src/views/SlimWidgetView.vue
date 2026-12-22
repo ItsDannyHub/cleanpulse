@@ -49,6 +49,7 @@ const services = computed(() => {
 })
 
 function onDrag(e: MouseEvent) {
+  if (e.button !== 0) return
   if ((e.target as HTMLElement).closest('button')) return
   nativeBridge.dragWindow()
 }

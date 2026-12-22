@@ -31,6 +31,8 @@ fn is_container_bridge(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "lo"
         || lower.starts_with("docker")
+        || lower.starts_with("podman")
+        || lower.starts_with("cni")
         || lower.starts_with("br-")
         || lower.starts_with("virbr")
         || lower.starts_with("veth")
@@ -44,11 +46,18 @@ fn is_tunnel_iface(name: &str) -> bool {
         || lower.starts_with("sing")
         || lower.starts_with("utun")
         || lower.starts_with("ppp")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("mullvad")
+        || lower.starts_with("proton")
+        || lower.starts_with("nordlynx")
 }
 
 /// Reads real `(rx_bytes, tx_bytes)` independently from `/sys/class/net/<iface>/statistics/`.
 #[cfg(target_os = "linux")]
 pub fn read_linux_iface_bytes(iface: &str) -> Option<(u64, u64)> {
+    if iface.is_empty() || iface.contains('/') || iface.contains("..") {
+        return None;
+    }
     let base = std::path::Path::new("/sys/class/net")
         .join(iface)
         .join("statistics");

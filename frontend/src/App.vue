@@ -50,6 +50,7 @@ const tabs = [
 ] as const
 
 function onProDrag(e: MouseEvent) {
+  if (e.button !== 0) return
   if ((e.target as HTMLElement).closest('button')) return
   nativeBridge.dragWindow()
 }
